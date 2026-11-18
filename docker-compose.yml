@@ -1,0 +1,130 @@
+# `docker compose up` starts the whole system, including the bundled listing-source simulator and mock LLM.
+# To use other instances, set LISTING_SOURCE_URL / LLM_BASE_URL (e.g. in .env); the built-in ones then run idle.
+
+x-backend: &backend
+  build: ./backend
+  environment: &backend-env
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-pulse}:${POSTGRES_PASSWORD:-pulse}@postgres:5432/${POSTGRES_DB:-pulse}
+    LISTING_SOURCE_URL: ${LISTING_SOURCE_URL:-http://listing-source:4002}
+    LLM_BASE_URL: ${LLM_BASE_URL:-http://mock-llm:4001/v1}
+    LLM_API_KEY: ${LLM_API_KEY:-dummy}
+    LLM_MODEL: ${LLM_MODEL:-mock-llm}
+    POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
+    SOURCE_RATE_LIMIT_RPS: ${SOURCE_RATE_LIMIT_RPS:-4.5}
+    SOURCE_RATE_MIN_RPS: ${SOURCE_RATE_MIN_RPS:-0.2}
+    SOURCE_TIMEOUT_SECONDS: ${SOURCE_TIMEOUT_SECONDS:-15}
+    SOURCE_MAX_ATTEMPTS: ${SOURCE_MAX_ATTEMPTS:-3}
+    SOURCE_MAX_CONCURRENCY: ${SOURCE_MAX_CONCURRENCY:-32}
+    POLL_LEASE_SECONDS: ${POLL_LEASE_SECONDS:-600}
+    NOT_FOUND_MAX_INTERVAL_SECONDS: ${NOT_FOUND_MAX_INTERVAL_SECONDS:-21600}
+    UNREACHABLE_AFTER_FAILURES: ${UNREACHABLE_AFTER_FAILURES:-5}
+    FIELD_REMOVAL_AFTER_POLLS: ${FIELD_REMOVAL_AFTER_POLLS:-3}
+    LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-20}
+    LLM_MAX_ATTEMPTS: ${LLM_MAX_ATTEMPTS:-3}
+    LLM_DAILY_CAP: ${LLM_DAILY_CAP:-2000}
+    LLM_MAX_SUMMARY_CHARS: ${LLM_MAX_SUMMARY_CHARS:-600}
+    LLM_MAX_CONCURRENCY: ${LLM_MAX_CONCURRENCY:-4}
+    SUMMARY_TEMPLATES_ENABLED: ${SUMMARY_TEMPLATES_ENABLED:-true}
+    RETENTION_DAYS: ${RETENTION_DAYS:-90}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pulse}
+      POSTGRES_DB: ${POSTGRES_DB:-pulse}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    <<: *backend
+    # Migrations run on start (idempotent; serialised with the worker by an advisory lock — ADR-011).
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    environment:
+      <<: *backend-env
+      DB_POOL_SIZE: "10"
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/api/health',timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+
+  worker:
+    <<: *backend
+    command: ["sh", "-c", "alembic upgrade head && exec python -m app.worker"]
+    environment:
+      <<: *backend-env
+      DB_POOL_SIZE: "20"
+    depends_on: # deliberately NOT on listing-source / mock-llm: the worker must tolerate them being down
+      postgres: { condition: service_healthy }
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${UI_PORT:-5173}:80"
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+  # The bundled simulators are COPIED into small images at build time (no bind mounts): nothing depends on
+  # host file sharing, so the stack behaves the same on macOS, Windows and SELinux hosts. Files run unchanged.
+  listing-source: # bundled simulator, built from files/
+    build:
+      context: ./files/listing-source
+      dockerfile_inline: |
+        FROM node:22-alpine
+        WORKDIR /srv
+        COPY listing-source-server.mjs listings.json ./
+        USER node
+        CMD ["node", "listing-source-server.mjs"]
+    environment:
+      PORT: "4002"
+    ports:
+      - "127.0.0.1:${SOURCE_PORT:-4002}:4002"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  mock-llm: # bundled simulator, built from files/
+    build:
+      context: ./files/mock-llm
+      dockerfile_inline: |
+        FROM python:3.13-alpine
+        WORKDIR /srv
+        COPY mock-llm-server.py ./
+        USER nobody
+        CMD ["python3", "mock-llm-server.py"]
+    environment:
+      PORT: "4001"
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "127.0.0.1:${LLM_PORT:-4001}:4001"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:4001/health',timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:
